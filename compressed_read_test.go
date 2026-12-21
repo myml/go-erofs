@@ -6,6 +6,8 @@ package erofs_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -253,6 +255,108 @@ func TestCompressedImageErrorCases(t *testing.T) {
 	})
 	if !failed {
 		t.Fatal("reading a truncated compressed image succeeded for every file")
+	}
+}
+
+// ztailContent returns payloads whose last logical cluster is small enough
+// for mkfs.erofs -E ztailpacking to store it inline in the inode metadata. The
+// sizes are chosen per codec so that the final lcluster is PLAIN: it has no
+// physical cluster address and must be read from the inline data area.
+func ztailContent() []struct {
+	codec   string
+	content []byte
+} {
+	seq := func(lines int) []byte {
+		var b bytes.Buffer
+		for i := 1; i <= lines; i++ {
+			fmt.Fprintln(&b, i)
+		}
+		return b.Bytes()
+	}
+	text := func(n int) []byte {
+		var b bytes.Buffer
+		for i := 1; b.Len() < n; i++ {
+			h := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d\n", i))))
+			fmt.Fprintf(&b, "entry %d %s value %s\n", i, h[:8], h[8:28])
+		}
+		return b.Bytes()[:n]
+	}
+	return []struct {
+		codec   string
+		content []byte
+	}{
+		{"lz4", seq(1055)},
+		{"lz4hc", seq(1078)},
+		{"deflate", seq(2217)},
+		{"lzma", text(10334)},
+		{"zstd", text(5824)},
+	}
+}
+
+// TestCompressedZtailpacking registers the regression for PR #51: reading an
+// image built with -E ztailpacking stopped at the last full logical cluster
+// with io.EOF instead of returning the inline tail.
+func TestCompressedZtailpacking(t *testing.T) {
+	if _, err := erofstest.CheckMkfsVersion("1.0"); err != nil {
+		t.Skipf("skipping: %v", err)
+	}
+	variants := []struct {
+		name  string
+		flags []string
+	}{
+		{"compact", []string{"-E", "ztailpacking"}},
+		{"legacy", []string{"-E", "legacy-compress,ztailpacking"}},
+	}
+	for _, tc := range ztailContent() {
+		for _, variant := range variants {
+			t.Run(tc.codec+"/"+variant.name, func(t *testing.T) {
+				source := t.TempDir()
+				if err := os.WriteFile(filepath.Join(source, "f"), tc.content, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				arguments := append([]string{"-z", tc.codec}, variant.flags...)
+				path := buildCompressedImage(t, source, arguments...)
+				img := openCompressedImage(t, path)
+
+				got, err := fs.ReadFile(img, "f")
+				if err != nil {
+					t.Fatalf("ReadFile(f): %v", err)
+				}
+				if !bytes.Equal(got, tc.content) {
+					t.Fatalf("ReadFile(f) = %d bytes, want %d", len(got), len(tc.content))
+				}
+
+				// Random access across the final cluster boundary must also
+				// include the inline tail.
+				file, err := img.Open("f")
+				if err != nil {
+					t.Fatalf("Open(f): %v", err)
+				}
+				defer func() { _ = file.Close() }()
+				readerAt, ok := file.(interface {
+					ReadAt([]byte, int64) (int, error)
+				})
+				if !ok {
+					t.Fatal("file does not implement io.ReaderAt")
+				}
+				offset := int64(len(tc.content)) - 128
+				if offset < 0 {
+					offset = 0
+				}
+				length := int64(len(tc.content)) - offset
+				buffer := make([]byte, length)
+				read, err := readerAt.ReadAt(buffer, offset)
+				if err != nil && !errorsIsEOF(err) {
+					t.Fatalf("ReadAt(%d): %v", offset, err)
+				}
+				if int64(read) != length {
+					t.Fatalf("ReadAt(%d) = %d bytes, want %d", offset, read, length)
+				}
+				if !bytes.Equal(buffer, tc.content[offset:]) {
+					t.Fatalf("ReadAt(%d) content mismatch", offset)
+				}
+			})
+		}
 	}
 }
 

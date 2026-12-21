@@ -232,6 +232,20 @@ func (img *image) readExtentData(ext compressedExtent) ([]byte, error) {
 	}
 
 	if ext.plain {
+		if ext.inline {
+			// -E ztailpacking may store the final lcluster in the inode
+			// metadata as inline PLAIN data (-E legacy-compress, uncompressible
+			// tails, ...). It has no pcluster address; read it directly.
+			if length > int64(ext.inlineSize) {
+				return nil, fmt.Errorf("nid %d: inline PLAIN extent length %d exceeds inline data size %d: %w",
+					ext.nid, length, ext.inlineSize, ErrInvalid)
+			}
+			data := make([]byte, length)
+			if _, err := img.meta.ReadAt(data, ext.inlineOffset); err != nil {
+				return nil, fmt.Errorf("nid %d: reading inline PLAIN cluster at %d: %w", ext.nid, ext.inlineOffset, err)
+			}
+			return data, nil
+		}
 		if uint64(length) > ext.pclusterBlocks*uint64(blockSize) {
 			return nil, fmt.Errorf("nid %d: PLAIN extent length %d exceeds %d cluster blocks: %w",
 				ext.nid, length, ext.pclusterBlocks, ErrInvalid)
