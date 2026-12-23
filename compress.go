@@ -307,24 +307,35 @@ func decodeClassicLZMA(input, output []byte, partial bool) error {
 	if len(input) < lzma.HeaderLen {
 		return fmt.Errorf("lzma: classic stream is %d bytes: %w", len(input), ErrInvalid)
 	}
+	// Validate the header before ReaderConfig.NewReader, which allocates the
+	// decoder dictionary. microLZMA bytes can otherwise look like a plausible
+	// classic header and trigger a wasted up-to-64 MiB allocation before the
+	// size check below rejects them.
+	if _, err := lzma.PropertiesForCode(input[0]); err != nil {
+		return fmt.Errorf("lzma: classic properties: %w: %v", ErrInvalid, err)
+	}
+	if uint64(binary.LittleEndian.Uint32(input[1:5])) > uint64(maxClassicLZMADictionary) {
+		return fmt.Errorf("lzma: classic dictionary exceeds %d bytes: %w", maxClassicLZMADictionary, ErrInvalid)
+	}
+	const lzmaUnknownSize = ^uint64(0)
+	declared := binary.LittleEndian.Uint64(input[5:13])
+	if declared != lzmaUnknownSize {
+		if declared > uint64(1<<63-1) {
+			return fmt.Errorf("lzma: classic size %d is out of range: %w", declared, ErrInvalid)
+		}
+		if partial {
+			if declared < uint64(len(output)) {
+				return fmt.Errorf("lzma: classic size %d is shorter than partial output %d: %w",
+					declared, len(output), ErrInvalid)
+			}
+		} else if declared != uint64(len(output)) {
+			return fmt.Errorf("lzma: classic size %d does not match output %d: %w",
+				declared, len(output), ErrInvalid)
+		}
+	}
 	reader, err := lzma.ReaderConfig{DictCap: maxClassicLZMADictionary}.NewReader(bytes.NewReader(input))
 	if err != nil {
 		return fmt.Errorf("lzma: classic stream: %w: %v", ErrInvalid, err)
-	}
-	header, ok := reader.Header()
-	if !ok {
-		return fmt.Errorf("lzma: classic stream header unavailable: %w", ErrInvalid)
-	}
-	if header.Size >= 0 {
-		if partial {
-			if header.Size < int64(len(output)) {
-				return fmt.Errorf("lzma: classic size %d is shorter than partial output %d: %w",
-					header.Size, len(output), ErrInvalid)
-			}
-		} else if header.Size != int64(len(output)) {
-			return fmt.Errorf("lzma: classic size %d does not match output %d: %w",
-				header.Size, len(output), ErrInvalid)
-		}
 	}
 	n, err := io.ReadFull(reader, output)
 	if err != nil {
