@@ -287,7 +287,57 @@ func lz4BlockLength(src []byte, outputLen int) (int, error) {
 	}
 }
 
+// maxClassicLZMADictionary bounds the dictionary a classic .lzma header may
+// request before the reader allocates it. The frozen Rust reference writer
+// uses 16 MiB by default; leave room for larger configured dictionaries while
+// still rejecting hostile headers that would exhaust memory.
+const maxClassicLZMADictionary = 64 << 20
+
+// decodeClassicLZMA decodes a classic LZMA1 stream, including its 13-byte
+// header. The frozen Rust reference EROFS writer emits this layout in
+// compressed pclusters, while mkfs.erofs emits the headerless microLZMA form
+// handled below. Try the classic layout first and let the microLZMA path
+// remain the fallback for mkfs.erofs images.
+//
+// The header carries the uncompressed size. Validate it against the requested
+// output so a microLZMA stream cannot be mistaken for a classic stream and
+// decoded into garbage. Partial references may request a prefix of a larger
+// pcluster, so only require that the declared size covers the prefix.
+func decodeClassicLZMA(input, output []byte, partial bool) error {
+	if len(input) < lzma.HeaderLen {
+		return fmt.Errorf("lzma: classic stream is %d bytes: %w", len(input), ErrInvalid)
+	}
+	reader, err := lzma.ReaderConfig{DictCap: maxClassicLZMADictionary}.NewReader(bytes.NewReader(input))
+	if err != nil {
+		return fmt.Errorf("lzma: classic stream: %w: %v", ErrInvalid, err)
+	}
+	header, ok := reader.Header()
+	if !ok {
+		return fmt.Errorf("lzma: classic stream header unavailable: %w", ErrInvalid)
+	}
+	if header.Size >= 0 {
+		if partial {
+			if header.Size < int64(len(output)) {
+				return fmt.Errorf("lzma: classic size %d is shorter than partial output %d: %w",
+					header.Size, len(output), ErrInvalid)
+			}
+		} else if header.Size != int64(len(output)) {
+			return fmt.Errorf("lzma: classic size %d does not match output %d: %w",
+				header.Size, len(output), ErrInvalid)
+		}
+	}
+	n, err := io.ReadFull(reader, output)
+	if err != nil {
+		return fmt.Errorf("lzma: classic decompressed %d bytes, want %d: %w: %v",
+			n, len(output), ErrInvalid, err)
+	}
+	return nil
+}
+
 func decodeLZMA(input, output []byte, cfg lzmaConfig, partial bool) error {
+	if err := decodeClassicLZMA(input, output, partial); err == nil {
+		return nil
+	}
 	if len(input) < 5 {
 		return fmt.Errorf("lzma: microLZMA stream is %d bytes: %w", len(input), ErrInvalid)
 	}

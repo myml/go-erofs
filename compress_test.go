@@ -70,9 +70,10 @@ func encodeLZ4(t *testing.T, source []byte) []byte {
 	return buffer[:written]
 }
 
-// encodeMicroLZMA returns a microLZMA stream: the inverted LZMA1 properties
-// byte followed by the range-coder stream without the classic .lzma header.
-func encodeMicroLZMA(t *testing.T, source []byte) []byte {
+// encodeClassicLZMA returns a classic .lzma stream with its 13-byte header.
+// The frozen Rust reference EROFS writer stores this form in compressed
+// pclusters, unlike mkfs.erofs's headerless microLZMA form.
+func encodeClassicLZMA(t *testing.T, source []byte) []byte {
 	t.Helper()
 	var buffer bytes.Buffer
 	writer, err := lzma.NewWriter(&buffer)
@@ -85,7 +86,14 @@ func encodeMicroLZMA(t *testing.T, source []byte) []byte {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	alone := buffer.Bytes()
+	return buffer.Bytes()
+}
+
+// encodeMicroLZMA returns a microLZMA stream: the inverted LZMA1 properties
+// byte followed by the range-coder stream without the classic .lzma header.
+func encodeMicroLZMA(t *testing.T, source []byte) []byte {
+	t.Helper()
+	alone := encodeClassicLZMA(t, source)
 	// alone: 1 byte properties, 4 bytes dictionary size, 8 bytes size,
 	// then a dummy zero byte and the range coder stream.
 	stream := alone[lzma.HeaderLen+1:]
@@ -150,6 +158,7 @@ func TestDecodeCompressionCluster(t *testing.T) {
 	}{
 		{"lz4", compressionLZ4, encodeLZ4(t, source)},
 		{"lzma", compressionLZMA, encodeMicroLZMA(t, source)},
+		{"lzma-classic", compressionLZMA, encodeClassicLZMA(t, source)},
 		{"deflate", compressionDeflate, encodeDeflate(t, source)},
 		{"zstd", compressionZstd, encodeZstd(t, source)},
 	}
@@ -202,6 +211,7 @@ func TestDecodeCompressionClusterPartial(t *testing.T) {
 	}{
 		{"lz4", compressionLZ4, encodeLZ4(t, source)},
 		{"lzma", compressionLZMA, encodeMicroLZMA(t, source)},
+		{"lzma-classic", compressionLZMA, encodeClassicLZMA(t, source)},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
