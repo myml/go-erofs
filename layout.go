@@ -76,15 +76,21 @@ func (w *erofsWriter) planLayout(root *erofsEntry) {
 					e.chunkBits = w.minChunkBits(e.size)
 				}
 			default:
-				// Full-image mode: decide inline vs plain
+				// Full-image mode: prefer the compact inline layout when it
+				// fits, then the compressed layout when requested, and fall
+				// back to a flat data block otherwise.
+				canInline := false
 				if !w.noInlineData && int(e.size) <= w.blockSize-headerSize {
 					inBlockOff := (currentOff + headerSize) % w.blockSize
-					if inBlockOff+int(e.size) <= w.blockSize {
-						e.layout = disk.LayoutFlatInline
-					} else {
-						e.layout = disk.LayoutFlatPlain
-					}
-				} else {
+					canInline = inBlockOff+int(e.size) <= w.blockSize
+				}
+				switch {
+				case canInline:
+					e.layout = disk.LayoutFlatInline
+				case w.compression != CompressionNone && e.size > 0 && e.data != nil:
+					e.layout = disk.LayoutCompressedFull
+					e.nLclusters = uint32((e.size + uint64(w.blockSize) - 1) / uint64(w.blockSize))
+				default:
 					e.layout = disk.LayoutFlatPlain
 				}
 			}
@@ -141,6 +147,17 @@ func (w *erofsWriter) planLayout(root *erofsEntry) {
 			}
 		}
 
+		// The compressed map header/index starts at round_up(inode end, 8) and
+		// should not straddle a block boundary. Move the inode to a fresh block
+		// when the combined inode and compressed trailer would cross one.
+		if e.layout == disk.LayoutCompressedFull {
+			blockOff = currentOff % w.blockSize
+			if blockOff+headerSize+e.trailingSize > w.blockSize {
+				currentOff = (currentOff + w.blockSize - 1) & ^(w.blockSize - 1)
+				e.nid = uint64(currentOff / 32)
+			}
+		}
+
 		currentOff += totalInodeSize
 	}
 
@@ -188,6 +205,15 @@ func (w *erofsWriter) calcTrailingSize(e *erofsEntry) int {
 		}
 		if e.layout == disk.LayoutFlatInline {
 			return int(e.size)
+		}
+		if e.layout == disk.LayoutCompressedFull {
+			// Compressed inode trailer: optional 4-byte alignment, the 8-byte
+			// map header, the 8-byte legacy index gap, then one 8-byte index
+			// entry per logical cluster.
+			headerSize := inodeCoreSize(e) + e.xattrSize
+			alignPad := (8 - (headerSize % 8)) % 8
+			return alignPad + disk.SizeZErofsMapHeader + 8 +
+				int(e.nLclusters)*disk.SizeZErofsLclusterIndex
 		}
 		return 0
 	case disk.StatTypeDir:

@@ -35,9 +35,18 @@ type erofsWriter struct {
 	blockSize    int
 	chunkBits    uint8                        // log2(chunkSize / blockSize); chunkSize = blockSize << chunkBits
 	noInlineData bool                         // disable tail-packing for regular files
+	compression  Compression                  // optional compressed-file layout
 	copyBuf      []byte                       // reusable buffer for io.CopyBuffer
 	zeroBuf      []byte                       // blockSize-length zero buffer for padding
 	inodeBuf     [disk.SizeInodeExtended]byte // scratch buffer for writeInode
+
+	compResolved bool            // compressor cache initialized
+	algoID       uint8           // on-disk algorithm ID for map headers
+	comp         blockCompressor // cache of the resolved codec
+	comprCfgs    []byte          // COMPR_CFGS record blob when required
+	cspool       *os.File        // compressed pcluster spool
+	cspoolOff    int64           // current byte offset in cspool
+	tempDir      string          // directory for the compressed-data spool
 }
 
 // inodeSize returns the on-disk inode header size for e.
@@ -74,6 +83,7 @@ func (w *erofsWriter) minChunkBits(size uint64) uint8 {
 
 func (w *erofsWriter) write(out io.WriteSeeker) error {
 	w.copyBuf = make([]byte, 256*1024) // shared io.CopyBuffer buffer
+	defer w.closeCspool()
 	return w.writeSeekable(out)
 }
 
@@ -164,9 +174,9 @@ func (w *erofsWriter) assignDataBlocks() {
 			if e.hardLinkPrimary != nil {
 				continue
 			}
-			if ds := w.flatPlainDataSize(e); ds > 0 {
+			if nblk := w.entryDataBlocks(e); nblk > 0 {
 				e.dataBlkAddr = addr
-				addr += uint32((ds + w.blockSize - 1) / w.blockSize)
+				addr += uint32(nblk)
 			}
 		}
 	} else {
@@ -176,9 +186,9 @@ func (w *erofsWriter) assignDataBlocks() {
 			if e.hardLinkPrimary != nil {
 				continue // secondary entries share the primary's data blocks
 			}
-			if ds := w.flatPlainDataSize(e); ds > 0 {
+			if nblk := w.entryDataBlocks(e); nblk > 0 {
 				e.dataBlkAddr = addr
-				addr += uint32((ds + w.blockSize - 1) / w.blockSize)
+				addr += uint32(nblk)
 			}
 		}
 		w.metaBlkAddr = addr // metadata follows data
@@ -190,6 +200,9 @@ func (w *erofsWriter) assignDataBlocks() {
 // rounded up to block boundary.
 func (w *erofsWriter) sbAreaSize() int {
 	n := disk.SuperBlockOffset + disk.SizeSuperBlock
+	if end := disk.SuperBlockOffset + disk.SizeSuperBlock + len(w.comprCfgs); end > n {
+		n = end
+	}
 	if len(w.devices) > 0 {
 		n += len(w.devices) * disk.SizeDeviceSlot
 	}
@@ -231,17 +244,20 @@ func (w *erofsWriter) writeBlock0(buf io.Writer) error {
 
 	// Count data blocks (skip secondary hard-link entries).
 	dataBlocks := 0
+	hasCompressed := false
 	for _, e := range w.entries {
 		if e.hardLinkPrimary != nil {
 			continue
 		}
-		if ds := w.flatPlainDataSize(e); ds > 0 {
-			dataBlocks += (ds + w.blockSize - 1) / w.blockSize
+		dataBlocks += w.entryDataBlocks(e)
+		if e.layout == disk.LayoutCompressedFull {
+			hasCompressed = true
 		}
 	}
 	totalBlocks := w.sbAreaBlocks() + metaBlocks + dataBlocks
 
 	var featureIncompat uint32
+	var comprAlgs uint16
 	var extraDevices uint16
 	var devtSlotOff uint16
 
@@ -256,6 +272,19 @@ func (w *erofsWriter) writeBlock0(buf io.Writer) error {
 			break
 		}
 	}
+	if hasCompressed {
+		featureIncompat |= disk.FeatureIncompatLZ4_0Padding
+		if len(w.comprCfgs) > 0 {
+			// The COMPR_CFGS blob occupies the same post-superblock bytes as
+			// the device-slot table in this writer. Device tables are not
+			// supported together with compressed files.
+			if len(w.devices) > 0 {
+				return fmt.Errorf("compressed EROFS images with external devices are not supported: %w", ErrNotImplemented)
+			}
+			featureIncompat |= disk.FeatureIncompatComprCfgs
+			comprAlgs = uint16(1) << w.algoID
+		}
+	}
 
 	sb := disk.SuperBlock{
 		MagicNumber:     disk.MagicNumber,
@@ -267,6 +296,7 @@ func (w *erofsWriter) writeBlock0(buf io.Writer) error {
 		Blocks:          uint32(totalBlocks),
 		MetaBlkAddr:     w.metaBlkAddr,
 		FeatureIncompat: featureIncompat,
+		ComprAlgs:       comprAlgs,
 		ExtraDevices:    extraDevices,
 		DevtSlotOff:     devtSlotOff,
 	}
@@ -276,6 +306,12 @@ func (w *erofsWriter) writeBlock0(buf io.Writer) error {
 		return fmt.Errorf("write superblock: %w", err)
 	}
 	copy(sbArea[disk.SuperBlockOffset:], sbBuf.Bytes())
+
+	// The COMPR_CFGS record blob immediately follows the fixed superblock.
+	if len(w.comprCfgs) > 0 {
+		off := disk.SuperBlockOffset + disk.SizeSuperBlock
+		copy(sbArea[off:], w.comprCfgs)
+	}
 
 	// Write device slots right after superblock.
 	for i, blocks := range w.devices {
@@ -335,33 +371,43 @@ func (w *erofsWriter) writeMetadataInodes(buf io.Writer) error {
 		// Write trailing data
 		switch e.mode & disk.StatTypeMask {
 		case disk.StatTypeReg:
-			if e.layout == disk.LayoutChunkBased && (e.size > 0 || len(e.chunks) > 0) {
-				// Align the chunk-index map to the chunk-index unit.
-				if e.chunkPad > 0 {
-					if _, err := buf.Write(w.zeroBuf[:e.chunkPad]); err != nil {
-						return err
+			switch e.layout {
+			case disk.LayoutChunkBased:
+				if e.size > 0 || len(e.chunks) > 0 {
+					// Align the chunk-index map to the chunk-index unit.
+					if e.chunkPad > 0 {
+						if _, err := buf.Write(w.zeroBuf[:e.chunkPad]); err != nil {
+							return err
+						}
+						metaStart += e.chunkPad
 					}
-					metaStart += e.chunkPad
+					if err := w.writeChunkIndexes(buf, e); err != nil {
+						return fmt.Errorf("write chunks for %s: %w", e.path, err)
+					}
+					metaStart += e.trailingSize
 				}
-				if err := w.writeChunkIndexes(buf, e); err != nil {
-					return fmt.Errorf("write chunks for %s: %w", e.path, err)
+			case disk.LayoutFlatInline:
+				if e.size > 0 && e.data != nil {
+					// e.data may be an unbounded reader (e.g. directData from CopyFrom);
+					// limit to e.size bytes to prevent overwriting subsequent metadata.
+					expected := int64(e.size)
+					n, err := io.CopyBuffer(onlyWriter{buf}, io.LimitReader(e.data, expected), w.copyBuf)
+					if c, ok := e.data.(io.Closer); ok {
+						_ = c.Close()
+					}
+					if err != nil {
+						return fmt.Errorf("write inline data for %s: %w", e.path, err)
+					}
+					if n != expected {
+						return fmt.Errorf("write inline data for %s: short read: got %d bytes, expected %d", e.path, n, expected)
+					}
+					metaStart += int(n)
+				}
+			case disk.LayoutCompressedFull:
+				if err := w.writeCompressedTrailing(buf, e); err != nil {
+					return fmt.Errorf("write compressed map for %s: %w", e.path, err)
 				}
 				metaStart += e.trailingSize
-			} else if e.layout == disk.LayoutFlatInline && e.size > 0 && e.data != nil {
-				// e.data may be an unbounded reader (e.g. directData from CopyFrom);
-				// limit to e.size bytes to prevent overwriting subsequent metadata.
-				expected := int64(e.size)
-				n, err := io.CopyBuffer(onlyWriter{buf}, io.LimitReader(e.data, expected), w.copyBuf)
-				if c, ok := e.data.(io.Closer); ok {
-					_ = c.Close()
-				}
-				if err != nil {
-					return fmt.Errorf("write inline data for %s: %w", e.path, err)
-				}
-				if n != expected {
-					return fmt.Errorf("write inline data for %s: short read: got %d bytes, expected %d", e.path, n, expected)
-				}
-				metaStart += int(n)
 			}
 		case disk.StatTypeDir:
 			if e.layout == disk.LayoutFlatInline {
@@ -656,6 +702,12 @@ func (w *erofsWriter) writeDataBlocks(out io.Writer) error {
 	for _, e := range w.entries {
 		if e.hardLinkPrimary != nil {
 			continue // secondary hard-link entries share the primary's data blocks
+		}
+		if e.layout == disk.LayoutCompressedFull {
+			if err := w.writeCompressedData(out, e); err != nil {
+				return err
+			}
+			continue
 		}
 		ds := w.flatPlainDataSize(e)
 		if ds == 0 {

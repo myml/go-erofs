@@ -45,8 +45,9 @@ type Writer struct {
 	spoolOff     int64    // current byte offset in spool
 	tempDir      string   // from WithTempDir
 	noInlineData bool     // from WithNoInlineData
-	cpBuf        []byte   // shared buffer for io.Copy into File
-	padBuf       []byte   // shared zero buffer for padding (block-sized, lazy)
+	compression  Compression
+	cpBuf        []byte // shared buffer for io.Copy into File
+	padBuf       []byte // shared zero buffer for padding (block-sized, lazy)
 }
 
 // File is a writable regular file returned by Writer.Create.
@@ -89,6 +90,7 @@ func Create(out io.WriteSeeker, opts ...CreateOpt) *Writer {
 		dataFile:     o.dataFile,
 		tempDir:      o.tempDir,
 		noInlineData: o.noInlineData,
+		compression:  o.compression,
 	}
 
 	if o.blockSize != 0 {
@@ -637,10 +639,16 @@ func (fsys *Writer) Close() error {
 		blockSize:    fsys.blockSize,
 		chunkBits:    chunkBits,
 		noInlineData: fsys.noInlineData,
+		compression:  fsys.compression,
+		tempDir:      fsys.tempDir,
 		zeroBuf:      make([]byte, fsys.blockSize),
 	}
 
 	ew.planLayout(root)
+	if err := ew.compressEntries(); err != nil {
+		ew.closeCspool()
+		return err
+	}
 	fixParentNids(root, root)
 
 	return ew.write(fsys.out)
@@ -969,10 +977,11 @@ type createOptions struct {
 	buildTime    uint64
 	buildTimeNs  uint32
 	hasBuildTime bool
-	blockSize    int      // 0 = use default
-	dataFile     *os.File // external data file for metadata-only mode
-	tempDir      string   // temp directory for spool file
-	noInlineData bool     // disable tail-packing for regular files
+	blockSize    int         // 0 = use default
+	dataFile     *os.File    // external data file for metadata-only mode
+	tempDir      string      // temp directory for spool file
+	noInlineData bool        // disable tail-packing for regular files
+	compression  Compression // optional compressed-file layout
 }
 
 // blockSizer may be implemented by an fs.FS to declare its block size.
@@ -1059,8 +1068,14 @@ type erofsEntry struct {
 	chunkPad      int  // 8-byte alignment pad between xattr area and chunk-index map
 	trailingSize  int
 
-	// Data block address for flat-plain files (full-image mode)
+	// Data block address for flat-plain or compressed files (full-image mode).
 	dataBlkAddr uint32
+
+	// Compressed-file layout (assigned during planning and compression).
+	nLclusters      uint32
+	nPblks          uint32
+	lclusterEntries []lclusterEntry
+	cspoolOff       int64
 }
 
 // --- Internal helpers ---

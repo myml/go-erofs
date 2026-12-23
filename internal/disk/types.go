@@ -16,14 +16,16 @@ const (
 		FeatureIncompatDeviceTable | FeatureIncompatZtailpacking |
 		FeatureIncompatFragments | FeatureIncompatXattrPrefixes
 
-	SizeSuperBlock      = 128
-	SizeInodeCompact    = 32
-	SizeInodeExtended   = 64
-	SizeDirent          = 12
-	SizeXattrBodyHeader = 12
-	SizeXattrEntry      = 4
-	SizeDeviceSlot      = 128
-	SizeChunkIndex      = 8
+	SizeSuperBlock          = 128
+	SizeInodeCompact        = 32
+	SizeInodeExtended       = 64
+	SizeDirent              = 12
+	SizeXattrBodyHeader     = 12
+	SizeXattrEntry          = 4
+	SizeDeviceSlot          = 128
+	SizeChunkIndex          = 8
+	SizeZErofsMapHeader     = 8
+	SizeZErofsLclusterIndex = 8
 
 	LayoutFlatPlain         = 0
 	LayoutCompressedFull    = 1

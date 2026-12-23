@@ -21,6 +21,7 @@ A Go library for reading and creating [EROFS](https://erofs.docs.kernel.org/) fi
 - [x] AUFS whiteout to overlayfs conversion
 - [x] Merge multiple filesystem layers with whiteout processing
 - [x] Read erofs files with compression (LZ4, LZMA, DEFLATE, ZSTD)
+- [x] Create erofs files with compression (LZ4, LZMA, ZSTD)
 
 ## Reading an EROFS image
 
@@ -79,4 +80,22 @@ w.Symlink("hello.txt", "/link")
 
 w.Close()
 outFile.Close()
+```
+
+## Creating compressed images
+
+Pass `erofs.WithCompression` when creating an image. Files that do not fit the
+inline layout are stored as `COMPRESSED_FULL` inodes; multiple logical clusters
+are grouped into one-block physical clusters when their compressed form fits,
+and incompressible clusters fall back to `PLAIN`. LZMA uses the classic
+13-byte header and LZMA/Zstandard pclusters use the same padding convention as
+the frozen linyaps reference writer. Tail-packing and big physical clusters are
+not used by this writer.
+
+```go
+w := erofs.Create(outFile, erofs.WithCompression(erofs.CompressionLZMA))
+w.CopyFrom(sourceFS)
+if err := w.Close(); err != nil {
+    log.Fatal(err)
+}
 ```
