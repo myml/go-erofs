@@ -9,6 +9,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 
 	erofs "github.com/erofs/go-erofs"
@@ -85,29 +87,41 @@ func TestCompressedWriterRoundTrip(t *testing.T) {
 				compression, len(image), uncompressedSize)
 		}
 
-		// fsck.erofs validates metadata and the overall image structure. It
-		// deliberately does not run --extract here: like images from the frozen
-		// Rust reference writer, LZMA/Zstd pclusters are padding-carrying
-		// streams without the stock mkfs microLZMA/compact stream marking, so
-		// the stock extractor rejects them. The Go reader below and the
-		// reference Rust reader both decode this exact layout.
+		// fsck.erofs validates metadata and the overall image structure.
 		erofstest.FsckErofsBytes(t, image)
 
 		efs, err := erofs.Open(bytes.NewReader(image))
 		if err != nil {
 			t.Fatalf("Open(compression %d): %v", compression, err)
 		}
-		for name, want := range map[string][]byte{
+		files := map[string][]byte{
 			"big.bin":         big,
 			"data/random.bin": random,
 			"data/small.txt":  small,
-		} {
+		}
+		for name, want := range files {
 			got, err := fs.ReadFile(efs, name)
 			if err != nil {
 				t.Fatalf("ReadFile(%s, compression %d): %v", name, compression, err)
 			}
 			if !bytes.Equal(got, want) {
 				t.Errorf("contents of %s differ with compression %d", name, compression)
+			}
+		}
+
+		// The stock extractor must accept the emitted pcluster encoding and
+		// compressed inode fields too. The helper skips when fsck.erofs is
+		// not installed.
+		if extracted, ok := erofstest.FsckExtractErofsBytes(t, image); ok {
+			for name, want := range files {
+				got, err := os.ReadFile(filepath.Join(extracted, name))
+				if err != nil {
+					t.Errorf("reading extracted %s (compression %d): %v", name, compression, err)
+					continue
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("extracted contents of %s differ with compression %d", name, compression)
+				}
 			}
 		}
 	}

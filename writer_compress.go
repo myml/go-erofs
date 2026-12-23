@@ -27,7 +27,7 @@ const (
 	CompressionNone Compression = iota
 	// CompressionLZ4 uses raw LZ4 blocks with EROFS zero-padding.
 	CompressionLZ4
-	// CompressionLZMA uses classic LZMA1 streams.
+	// CompressionLZMA uses microLZMA streams.
 	CompressionLZMA
 	// CompressionZstd uses standard Zstandard frames.
 	CompressionZstd
@@ -108,10 +108,20 @@ func (lzmaBlockCompressor) compress(src []byte) ([]byte, error) {
 	if err := writer.Close(); err != nil {
 		return nil, fmt.Errorf("lzma compress close: %w", err)
 	}
-	if output.Len() >= len(src) {
+	classic := output.Bytes()
+	if len(classic) < lzma.HeaderLen+1 {
 		return nil, nil
 	}
-	return output.Bytes(), nil
+	// EROFS stores LZMA as microLZMA: the inverted properties byte followed by
+	// the range-coder stream. The xz writer emits a classic 13-byte header and
+	// a dummy zero byte before that stream; drop both.
+	micro := make([]byte, 0, len(classic)-lzma.HeaderLen)
+	micro = append(micro, ^classic[0])
+	micro = append(micro, classic[lzma.HeaderLen+1:]...)
+	if len(micro) >= len(src) {
+		return nil, nil
+	}
+	return micro, nil
 }
 
 func (lzmaBlockCompressor) algorithmID() uint8 { return disk.CompressionLZMA }
@@ -368,20 +378,16 @@ func (w *erofsWriter) compressEntry(e *erofsEntry) error {
 }
 
 // emitCompressedPcluster pads one compressed pcluster to a full block and
-// appends it to the compressed-data spool. LZ4 uses the leading zero padding
-// required by EROFS_FEATURE_INCOMPAT_LZ4_0PADDING; the other codecs are
-// left-aligned with trailing zeros.
+// appends it to the compressed-data spool. EROFS right-aligns compressed
+// payloads in the physical cluster: leading zero bytes are the pad required by
+// EROFS_FEATURE_INCOMPAT_LZ4_0PADDING (and mandatory for the other codecs).
 func (w *erofsWriter) emitCompressedPcluster(data []byte) error {
 	if len(data) > w.blockSize {
 		return fmt.Errorf("compressed pcluster is %d bytes, block size is %d: %w",
 			len(data), w.blockSize, ErrInvalid)
 	}
 	block := make([]byte, w.blockSize)
-	if w.compression == CompressionLZ4 {
-		copy(block[w.blockSize-len(data):], data)
-	} else {
-		copy(block, data)
-	}
+	copy(block[w.blockSize-len(data):], data)
 	return w.writeCspool(block)
 }
 

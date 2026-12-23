@@ -457,10 +457,17 @@ func (w *erofsWriter) writeInode(buf io.Writer, e *erofsEntry) error {
 
 	switch e.mode & disk.StatTypeMask {
 	case disk.StatTypeReg:
-		if e.layout == disk.LayoutChunkBased {
+		switch e.layout {
+		case disk.LayoutChunkBased:
 			inodeData = disk.LayoutChunkFormatIndexes | uint32(w.entryChunkBits(e))
-		} else if e.layout == disk.LayoutFlatPlain && e.size > 0 {
-			inodeData = e.dataBlkAddr
+		case disk.LayoutCompressedFull:
+			// For compressed inodes i_u.compressed_blocks records the number of
+			// pcluster blocks. Stock fsck uses it to bound the last pcluster.
+			inodeData = e.nPblks
+		case disk.LayoutFlatPlain:
+			if e.size > 0 {
+				inodeData = e.dataBlkAddr
+			}
 		}
 	case disk.StatTypeDir, disk.StatTypeSymlink:
 		if e.layout == disk.LayoutFlatPlain {

@@ -87,10 +87,11 @@ outFile.Close()
 Pass `erofs.WithCompression` when creating an image. Files that do not fit the
 inline layout are stored as `COMPRESSED_FULL` inodes; multiple logical clusters
 are grouped into one-block physical clusters when their compressed form fits,
-and incompressible clusters fall back to `PLAIN`. LZMA uses the classic
-13-byte header and LZMA/Zstandard pclusters use the same padding convention as
-the frozen linyaps reference writer. Tail-packing and big physical clusters are
-not used by this writer.
+and incompressible clusters fall back to `PLAIN`. LZMA is emitted as microLZMA,
+the compressed block count is recorded in the inode, and all compressed
+pcluster payloads are right-aligned with leading zero padding, matching the
+stock EROFS writer so `fsck.erofs --extract` accepts the result. Tail-packing
+and big physical clusters are not used by this writer.
 
 ```go
 w := erofs.Create(outFile, erofs.WithCompression(erofs.CompressionLZMA))
